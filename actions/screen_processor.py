@@ -178,12 +178,15 @@ def _capture_camera() -> tuple[bytes, str]:
             cap.release()
             continue
         try:
-            for _ in range(12):
+            # Let macOS camera auto-exposure and white balance settle. Keep the
+            # newest valid frame rather than the very first frame after opening.
+            valid_frames = 0
+            for _ in range(30):
                 ret, candidate = cap.read()
                 if ret and candidate is not None:
                     frame = candidate
                     used_index = index
-                    break
+                    valid_frames += 1
         finally:
             cap.release()
         if frame is not None:
