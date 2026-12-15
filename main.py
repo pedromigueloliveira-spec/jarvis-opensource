@@ -98,6 +98,96 @@ from core.wake_word            import (
 # again (wake-word mode only).
 WAKE_SLEEP_TIMEOUT = 120.0   # seconds (2 minutes)
 
+# ── MacBook Neo additions (kept in this single file) ─────────────────────────
+# OpenAI text helper: optional, uses OPENAI_API_KEY from the environment.
+# The existing Gemini Live voice engine remains the default.
+def jarvis_openai_text(prompt: str, model: str = "gpt-4.1-mini") -> str:
+    """Send one text prompt to OpenAI. No key is stored in the project."""
+    import urllib.request
+    import urllib.error
+
+    api_key = os.environ.get("OPENAI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("Configure OPENAI_API_KEY in the environment first.")
+    payload = json.dumps({
+        "model": model,
+        "input": str(prompt),
+    }).encode("utf-8")
+    request = urllib.request.Request(
+        "https://api.openai.com/v1/responses",
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:1000]
+        raise RuntimeError(f"OpenAI API error ({exc.code}): {detail}") from exc
+    parts = []
+    for item in result.get("output", []):
+        for block in item.get("content", []):
+            if block.get("type") == "output_text":
+                parts.append(block.get("text", ""))
+    return "\n".join(part for part in parts if part).strip()
+
+
+def jarvis_camera_for_60_seconds(on_frame=None, seconds: int = 60):
+    """Open the Mac camera for up to 60 seconds and release it reliably.
+
+    Frames stay local unless the caller's on_frame callback explicitly sends
+    them elsewhere. Returns the number of frames delivered to the callback.
+    """
+    import platform
+    import time
+
+    try:
+        import cv2
+    except ImportError as exc:
+        raise RuntimeError("OpenCV is required for camera access.") from exc
+    if platform.system() != "Darwin":
+        raise RuntimeError("This camera helper is intended for macOS.")
+    duration = max(1, min(int(seconds), 60))
+    camera = cv2.VideoCapture(0, cv2.CAP_AVFOUNDATION)
+    if not camera.isOpened():
+        camera.release()
+        raise RuntimeError("Could not open the camera. Check macOS camera permission.")
+    delivered = 0
+    deadline = time.monotonic() + duration
+    try:
+        while time.monotonic() < deadline:
+            ok, frame = camera.read()
+            if not ok:
+                time.sleep(0.05)
+                continue
+            delivered += 1
+            if on_frame is not None:
+                on_frame(frame)
+    finally:
+        camera.release()
+    return delivered
+
+
+def jarvis_close_app_macos(app_name: str) -> bool:
+    """Ask macOS to quit an app by its display name; does not force-kill it."""
+    import platform
+    import subprocess
+    if platform.system() != "Darwin":
+        return False
+    name = str(app_name or "").strip()
+    if not name or any(ch in name for ch in ('"', "\\", "\n", "\r")):
+        return False
+    result = subprocess.run(
+        ["osascript", "-e", f'tell application "{name}" to quit'],
+        capture_output=True, text=True, timeout=10,
+    )
+    return result.returncode == 0
+
+
 def get_base_dir():
     if getattr(sys, "frozen", False):
         return Path(sys.executable).parent
