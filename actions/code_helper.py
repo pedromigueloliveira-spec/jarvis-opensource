@@ -3,11 +3,6 @@ import sys
 import json
 import re
 import time
-import ast
-import difflib
-import hashlib
-import os
-import tempfile
 from pathlib import Path
 
 
@@ -80,165 +75,8 @@ def _read_file(file_path: str) -> tuple[str, str]:
         return "", f"Could not read file: {e}"
 
 
-def _save_jarvis_source_with_confirmation(
-    path: Path,
-    content: str,
-    change_description: str = "",
-) -> str | None:
-    """Protect edits to this running project's own Python source.
-
-    External files keep the normal code-helper behaviour. Files inside the
-    Jarvis installation are restricted to known source folders, syntax-checked,
-    backed up outside the repository, and written only after a human confirms
-    the proposed diff in the HUD.
-    """
+def _save_file(path: Path, content: str) -> str:
     try:
-        if path.is_symlink():
-            return "Refused: symbolic links cannot be modified by the self-code editor."
-
-        absolute_path = Path(os.path.abspath(path))
-        try:
-            absolute_path.relative_to(BASE_DIR.resolve())
-        except ValueError:
-            return None  # Not part of this Jarvis installation.
-
-        resolved = path.resolve()
-        try:
-            relative = resolved.relative_to(BASE_DIR.resolve())
-        except ValueError:
-            return "Refused: this project path resolves outside the Jarvis folder."
-
-        # Only existing Python source files in the application source tree.
-        allowed_root_file = len(relative.parts) == 1 and relative.name in {"main.py", "ui.py"}
-        allowed_source_dir = (
-            len(relative.parts) >= 2
-            and relative.parts[0] in {"actions", "core", "memory", "plugins"}
-            and relative.suffix == ".py"
-        )
-        if relative.suffix != ".py" or not (allowed_root_file or allowed_source_dir):
-            return (
-                f"Refused: {relative.as_posix()} is not an allowed Jarvis Python source file. "
-                "Only main.py, ui.py, and Python files under actions/, core/, memory/, or plugins/ can be edited."
-            )
-        if relative.as_posix() == "actions/code_helper.py":
-            return "Refused: the self-edit safety and approval mechanism cannot edit its own guard file."
-        if not resolved.is_file():
-            return "Refused: self-modification can edit existing files only; it cannot create or delete project files."
-        if len(content) > 350_000:
-            return "Refused: the proposed source file is too large for a safe single-file edit."
-
-        original_bytes = resolved.read_bytes()
-        original_text = original_bytes.decode("utf-8")
-        if original_text == content:
-            return f"No changes were needed for {relative.as_posix()}."
-
-        # Parse only; never execute the proposed code during validation.
-        ast.parse(content, filename=str(resolved))
-        original_hash = hashlib.sha256(original_bytes).hexdigest()
-
-        stamp = str(time.time_ns())
-        backup_path = (
-            Path.home() / ".jarvis_backups" / "jarvis-opensource"
-            / relative.parent / f"{relative.name}.{stamp}.bak"
-        )
-        diff_lines = list(difflib.unified_diff(
-            original_text.splitlines(),
-            content.splitlines(),
-            fromfile=f"{relative.as_posix()} (current)",
-            tofile=f"{relative.as_posix()} (proposed)",
-            lineterm="",
-        ))
-        preview = "\n".join(diff_lines[:24])
-        if len(diff_lines) > 24:
-            preview += "\n... diff preview shortened; the full original is backed up."
-        summary = (change_description or "Code update requested by the user").strip()
-        title = f"Approve Jarvis code change: {relative.as_posix()}"
-        detail = (
-            f"File: {relative.as_posix()}\n"
-            f"Requested change: {summary[:350]}\n"
-            f"Validation: Python syntax passed (ast.parse); code was not executed.\n"
-            f"Backup after approval: {backup_path}\n\n"
-            f"Diff preview:\n{preview[:2200]}"
-        )
-
-        from core import confirm as confirm_gate
-        if confirm_gate.pending_title():
-            return (
-                "Another confirmation is already waiting on the HUD. "
-                "Please approve or cancel it before proposing another code change."
-            )
-
-        def _apply_confirmed_change() -> str:
-            temp_name = None
-            try:
-                current_bytes = resolved.read_bytes()
-                current_hash = hashlib.sha256(current_bytes).hexdigest()
-                if current_hash != original_hash:
-                    return (
-                        f"Refused to overwrite {relative.as_posix()}: the file changed "
-                        "after the proposal was prepared. Please ask me to prepare it again."
-                    )
-
-                current_text = current_bytes.decode("utf-8")
-                ast.parse(content, filename=str(resolved))
-                backup_path.parent.mkdir(parents=True, exist_ok=True)
-                backup_path.write_bytes(current_bytes)
-
-                with tempfile.NamedTemporaryFile(
-                    mode="w",
-                    encoding="utf-8",
-                    newline="",
-                    prefix=f".{resolved.name}.",
-                    suffix=".tmp",
-                    dir=str(resolved.parent),
-                    delete=False,
-                ) as temp_file:
-                    temp_file.write(content)
-                    temp_file.flush()
-                    os.fsync(temp_file.fileno())
-                    temp_name = temp_file.name
-
-                os.replace(temp_name, resolved)
-                temp_name = None
-                return (
-                    f"Updated {relative.as_posix()} after your confirmation. "
-                    f"Original backup: {backup_path}. "
-                    "Restart Jarvis to load the changed code. No automatic execution was performed."
-                )
-            except Exception as exc:
-                return f"Could not apply the confirmed change to {relative.as_posix()}: {exc}"
-            finally:
-                if temp_name:
-                    try:
-                        os.unlink(temp_name)
-                    except OSError:
-                        pass
-
-        return confirm_gate.request(
-            key="jarvis_self_code",
-            title=title,
-            detail=detail,
-            run=_apply_confirmed_change,
-        )
-    except SyntaxError as exc:
-        return (
-            f"Refused: the proposed Python code has a syntax error at line "
-            f"{exc.lineno}: {exc.msg}. The original file was not changed."
-        )
-    except UnicodeDecodeError:
-        return "Refused: the existing source file is not valid UTF-8."
-    except Exception as exc:
-        return f"Could not prepare a safe self-code change: {exc}"
-
-
-def _save_file(path: Path, content: str, change_description: str = "") -> str:
-    try:
-        guarded_result = _save_jarvis_source_with_confirmation(
-            path, content, change_description
-        )
-        if guarded_result is not None:
-            return guarded_result
-
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
         return f"Saved to: {path}"
@@ -326,7 +164,7 @@ def _detect_intent(description: str, file_path: str, code: str) -> str:
         return "explain"
     return "write"
 
-def _write(description: str, language: str, output_path: str, player=None) -> tuple[str, Path, str]:
+def _write(description: str, language: str, output_path: str, player=None) -> tuple[str, Path]:
     lang  = language or "python"
     model = _get_gemini()
 
@@ -346,8 +184,8 @@ Code:"""
     response = model.generate_content(prompt)
     code     = _clean_code(response.text)
     path     = _resolve_save_path(output_path, lang)
-    status = _save_file(path, code, change_description=description)
-    return code, path, status
+    _save_file(path, code)
+    return code, path
 
 
 def _fix_code(code: str, error_output: str, description: str) -> str:
@@ -416,9 +254,7 @@ def _build(description, language, output_path, args, timeout, speak=None, player
     lang = language or "python"
 
     try:
-        code, path, status = _write(description, lang, output_path, player)
-        if "[CONFIRMATION_PENDING]" in status or status.startswith("Refused:"):
-            return f"Build stopped before running. {status}"
+        code, path = _write(description, lang, output_path, player)
         print(f"[Code] ✅ Written: {path}")
     except Exception as e:
         msg = f"Could not write initial code: {e}"
@@ -467,13 +303,9 @@ def _write_action(description, language, output_path, player) -> str:
     if player:
         player.write_log("[Code] Writing code...")
     try:
-        code, path, status = _write(description, language, output_path, player)
-        if "[CONFIRMATION_PENDING]" in status:
-            return f"Code prepared; waiting for your confirmation in the Jarvis window. {status}\n\nPreview:\n{_preview(code)}"
-        if status.startswith("Refused:"):
-            return status
+        code, path = _write(description, language, output_path, player)
         print(f"[Code] ✅ Written: {path}")
-        return f"Code written. {status}\n\nPreview:\n{_preview(code)}"
+        return f"Code written. Saved to: {path}\n\nPreview:\n{_preview(code)}"
     except Exception as e:
         return f"Could not generate code: {e}"
 
@@ -509,16 +341,9 @@ Updated code:"""
     except Exception as e:
         return f"Could not edit code: {e}"
 
-    status = _save_file(Path(file_path), edited, change_description=instruction)
-    if "[CONFIRMATION_PENDING]" in status:
-        print(f"[Code] Proposed self-code edit: {file_path} (awaiting human confirmation)")
-        label = "Change prepared; it has NOT been saved yet. Confirm it in the Jarvis window."
-    elif status.startswith("Refused:"):
-        label = "The edit was refused; the original file was not changed."
-    else:
-        print(f"[Code] ✅ Edited: {file_path}")
-        label = "File edited."
-    return f"{label} {status}\n\nPreview:\n{_preview(edited)}"
+    status = _save_file(Path(file_path), edited)
+    print(f"[Code] ✅ Edited: {file_path}")
+    return f"File edited. {status}\n\nPreview:\n{_preview(edited)}"
 
 
 def _explain_action(file_path, code, player) -> str:
@@ -555,24 +380,6 @@ def _run_action(file_path, args, timeout, player) -> str:
     p = Path(file_path)
     if not p.exists():
         return f"File not found: {file_path}"
-    try:
-        relative = p.resolve().relative_to(BASE_DIR.resolve())
-    except ValueError:
-        relative = None
-    if relative is not None:
-        is_jarvis_source = (
-            (len(relative.parts) == 1 and relative.name in {"main.py", "ui.py"})
-            or (
-                len(relative.parts) >= 2
-                and relative.parts[0] in {"actions", "core", "memory", "plugins"}
-                and relative.suffix == ".py"
-            )
-        )
-        if is_jarvis_source:
-            return (
-                "Refused: the code helper will not execute Jarvis's own source files. "
-                "Changes must be reviewed, confirmed, and then loaded by restarting Jarvis."
-            )
     if player:
         player.write_log(f"[Code] Running {p.name}...")
     return _run_file(p, args, timeout)
@@ -619,21 +426,15 @@ Optimized code:"""
     else:
         save_path = _resolve_save_path(output_path, lang)
 
-    status = _save_file(save_path, optimized, change_description="Optimize/refactor the requested code")
-    if "[CONFIRMATION_PENDING]" in status:
-        label = "Optimization prepared; it has NOT been saved yet. Confirm it in the Jarvis window."
-    elif status.startswith("Refused:"):
-        label = "The optimization was refused; the original file was not changed."
-    else:
-        print(f"[Code] ✅ Optimized: {save_path}")
-        label = "Code optimized."
+    status = _save_file(save_path, optimized)
+    print(f"[Code] ✅ Optimized: {save_path}")
 
     original_lines  = len(code.splitlines())
     optimized_lines = len(optimized.splitlines())
     diff = original_lines - optimized_lines
 
     return (
-        f"{label} {status}\n"
+        f"Code optimized. {status}\n"
         f"Lines: {original_lines} → {optimized_lines} "
         f"({'−' if diff > 0 else '+'}{abs(diff)} lines)\n\n"
         f"Preview:\n{_preview(optimized)}"
@@ -706,18 +507,9 @@ Be specific and actionable. If you see an error message, quote it exactly."""
             if code_match:
                 fixed_code = code_match.group(1).strip()
                 save_path  = Path(file_path)
-                status = _save_file(
-                    save_path,
-                    fixed_code,
-                    change_description=description or "Apply the code fix identified from the screen",
-                )
-                if "[CONFIRMATION_PENDING]" in status:
-                    analysis += f"\n\nChange prepared for {file_path}; it has NOT been saved. Confirm it in the Jarvis window. {status}"
-                elif status.startswith("Refused:"):
-                    analysis += f"\n\nThe proposed change was refused. {status}"
-                else:
-                    analysis += f"\n\n✅ Fixed code has been saved to: {file_path}"
-                    print(f"[Code] ✅ Fixed code saved: {file_path}")
+                _save_file(save_path, fixed_code)
+                analysis += f"\n\n✅ Fixed code has been saved to: {file_path}"
+                print(f"[Code] ✅ Fixed code saved: {file_path}")
 
         return analysis
 
@@ -796,7 +588,7 @@ def code_helper(
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "code_helper",
-    "description": "Writes, edits, explains, runs, or builds code files. Can edit this Jarvis installation's own Python source when asked. Every in-project source edit is syntax-checked, shown as a diff preview, backed up, and requires the user's explicit CONFIRM button before saving. Never claim a Jarvis source change is saved until confirmation is given.",
+    "description": "Writes, edits, explains, runs, or builds code files.",
     "parameters": {
         "type": "OBJECT",
         "properties": {
@@ -818,7 +610,7 @@ TOOL = {
             },
             "file_path": {
                 "type": "STRING",
-                "description": "Path to existing file for edit/explain/run/build. For this Jarvis source, use a project-relative path such as main.py, ui.py, actions/open_app.py, or core/audio_devices.py."
+                "description": "Path to existing file for edit/explain/run/build"
             },
             "code": {
                 "type": "STRING",
