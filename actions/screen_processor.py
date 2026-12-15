@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import json
+import platform
 import sys
 from pathlib import Path
 
@@ -62,7 +63,9 @@ def _save_config_key(key: str, value) -> None:
 
 
 def _get_os() -> str:
-    return _load_config().get("os_system", "windows").lower()
+    """Detect the real host OS; old config files may contain a stale OS value."""
+    name = platform.system().lower()
+    return {"darwin": "mac"}.get(name, name)
 
 
 _IMG_MAX_W = 1280
@@ -119,13 +122,14 @@ def _probe_camera(index: int, backend: int, warmup: int = 5) -> bool:
     if not cap.isOpened():
         cap.release()
         return False
-    for _ in range(warmup):
-        cap.read()
-    ret, frame = cap.read()
-    cap.release()
-    if not ret or frame is None:
+    try:
+        for _ in range(max(1, warmup)):
+            ret, frame = cap.read()
+            if ret and frame is not None:
+                return True
         return False
-    return bool(np.mean(frame) > 8)
+    finally:
+        cap.release()
 
 
 def _detect_camera_index() -> int:
@@ -146,8 +150,12 @@ def _detect_camera_index() -> int:
 
 def _get_camera_index() -> int:
     cfg = _load_config()
-    if "camera_index" in cfg:
-        return int(cfg["camera_index"])
+    try:
+        index = int(cfg.get("camera_index", -1))
+        if 0 <= index <= 5:
+            return index
+    except (TypeError, ValueError):
+        pass
     return _detect_camera_index()
 
 
@@ -155,21 +163,42 @@ def _capture_camera() -> tuple[bytes, str]:
     if not _CV2:
         raise RuntimeError("OpenCV (cv2) is not installed. Run: pip install opencv-python")
 
-    index   = _get_camera_index()
+    preferred = _get_camera_index()
     backend = _cv2_backend()
-    cap     = cv2.VideoCapture(index, backend)
+    candidates = [preferred] + [i for i in range(6) if i != preferred]
+    frame = None
+    used_index = None
 
-    if not cap.isOpened():
-        raise RuntimeError(f"Camera index {index} could not be opened.")
+    # A cached camera index can become stale (for example, after switching
+    # between the built-in webcam and an iPhone/USB camera). Try it first, then
+    # scan the remaining macOS AVFoundation indexes.
+    for index in candidates:
+        cap = cv2.VideoCapture(index, backend)
+        if not cap.isOpened():
+            cap.release()
+            continue
+        try:
+            for _ in range(12):
+                ret, candidate = cap.read()
+                if ret and candidate is not None:
+                    frame = candidate
+                    used_index = index
+                    break
+        finally:
+            cap.release()
+        if frame is not None:
+            break
 
-    for _ in range(10):
-        cap.read()
+    if frame is None:
+        backend_name = "AVFoundation" if _get_os() == "mac" else "OpenCV"
+        raise RuntimeError(
+            f"No webcam frame received. Tried camera indexes {candidates} "
+            f"using {backend_name}. Check that no other app is using the camera."
+        )
 
-    ret, frame = cap.read()
-    cap.release()
-
-    if not ret or frame is None:
-        raise RuntimeError("Camera returned no frame.")
+    if used_index != preferred:
+        _save_config_key("camera_index", used_index)
+        print(f"[Vision] ✅ Using camera index {used_index}")
 
     if _PIL:
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -179,5 +208,7 @@ def _capture_camera() -> tuple[bytes, str]:
         img.save(buf, format="JPEG", quality=_JPEG_Q)
         return buf.getvalue(), "image/jpeg"
 
-    _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, _JPEG_Q])
+    ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, _JPEG_Q])
+    if not ok:
+        raise RuntimeError("Could not encode the webcam frame as JPEG.")
     return buf.tobytes(), "image/jpeg"
