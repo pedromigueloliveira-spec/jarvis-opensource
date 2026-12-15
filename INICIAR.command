@@ -1,6 +1,5 @@
 #!/bin/bash
 # Start JARVIS from this folder on macOS.
-set -e
 cd "$(dirname "$0")"
 if [ -x ".venv/bin/python" ]; then
   PYTHON=".venv/bin/python"
