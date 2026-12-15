@@ -3835,37 +3835,71 @@ class MainWindow(QMainWindow):
         t.start()
 
     def _cam_loop(self) -> None:
+        cap = None
         try:
             import cv2
-            # Reuse camera index detected by screen_processor (cached in api_keys.json)
+            # Use the native macOS AVFoundation backend. CAP_ANY can select an
+            # unsuitable backend on some Mac/OpenCV combinations.
+            if _OS == "Windows":
+                backend = cv2.CAP_DSHOW
+            elif _OS == "Darwin":
+                backend = cv2.CAP_AVFOUNDATION
+            else:
+                backend = cv2.CAP_ANY
+
             cam_idx = 0
             try:
                 import json as _j
                 cfg = _j.loads((CONFIG_DIR / "api_keys.json").read_text())
                 cam_idx = int(cfg.get("camera_index", 0))
             except Exception:
-                pass
-            try:
-                backend = cv2.CAP_DSHOW if _OS == "Windows" else cv2.CAP_ANY
-            except AttributeError:
-                backend = 0
-            cap = cv2.VideoCapture(cam_idx, backend)
-            if not cap.isOpened():
-                cap = cv2.VideoCapture(0)
-            if not cap.isOpened():
+                cfg = {}
+
+            # Try the saved index first, then other indexes if macOS assigned
+            # the webcam a different device number.
+            candidates = [cam_idx] + [i for i in range(6) if i != cam_idx]
+            for index in candidates:
+                candidate = cv2.VideoCapture(index, backend)
+                if not candidate.isOpened():
+                    candidate.release()
+                    continue
+                ready = False
+                for _ in range(12):
+                    ret, frame = candidate.read()
+                    if ret and frame is not None:
+                        ready = True
+                        break
+                if ready:
+                    cap = candidate
+                    if index != cam_idx:
+                        try:
+                            cfg["camera_index"] = index
+                            (CONFIG_DIR / "api_keys.json").write_text(
+                                _j.dumps(cfg, indent=4), encoding="utf-8"
+                            )
+                        except Exception:
+                            pass
+                    print(f"[Camera] Preview opened on index {index}")
+                    break
+                candidate.release()
+
+            if cap is None:
+                print(f"[Camera] Could not open a webcam using indexes {candidates}.")
                 return
-            # warm-up frames
-            for _ in range(5):
-                cap.read()
+
             while not self._cam_stop.wait(0.033) and cap.isOpened():
                 ret, frame = cap.read()
                 if ret and frame is not None:
-                    _, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 65])
-                    self._cam_frame_sig.emit(buf.tobytes())
-            cap.release()
+                    ok, buf = cv2.imencode(
+                        ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 65]
+                    )
+                    if ok:
+                        self._cam_frame_sig.emit(buf.tobytes())
         except Exception as e:
             print(f"[Camera] Stream error: {e}")
         finally:
+            if cap is not None:
+                cap.release()
             self._cam_stream_sig.emit(False)
 
     def stop_camera_stream(self) -> None:
